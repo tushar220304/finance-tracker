@@ -2,81 +2,106 @@
 
 ## Project Overview
 
-Python-based finance tracking system with Django REST Framework backend and React frontend. Users manage income/expense transactions with role-based access control.
+Python-based finance tracking system with Django REST Framework backend and React frontend. Role-based access control with JWT authentication. Users can manage income/expense transactions with filtering, analytics, and CSV export.
 
-## Commands
+## Setup
 
 ### Backend (run from `BE/`)
 ```bash
-uv venv .venv                        # create virtualenv
-source .venv/bin/activate             # activate
-uv pip install -r requirements.txt    # install deps (Python 3.9+, Django 4.2)
-python manage.py makemigrations       # create migrations
-python manage.py migrate              # apply migrations
-python manage.py seed_data            # seed roles, permissions, categories, admin user
-python manage.py runserver 8000       # start Django dev server
+uv venv .venv
+source .venv/bin/activate
+uv pip install -r requirements.txt
+python manage.py migrate
+python manage.py seed_data
+python manage.py runserver 8000
 ```
 
 ### Frontend (run from `FE/`)
 ```bash
-npm install                        # install deps
-npm run dev                        # start Vite dev server (port 5173, proxies /api to :8000)
-npm run build                      # production build
-npx tsc --noEmit                   # type-check without building
+npm install
+npm run dev
 ```
+
+Frontend runs on `http://localhost:5173` and proxies `/api` to Django on port 8000.
+
+### Seeded Users
+
+| User | Password | Role |
+|------|----------|------|
+| `admin` | `admin123` | Admin |
+| `analyst_user` | `analyst123` | Analyst |
+| `viewer_user` | `viewer123` | Viewer |
+
+50 dummy transactions are seeded across Jan–Apr 2026.
 
 ## Architecture
 
-### Backend (`BE/`) — Django + DRF
+### Backend (`BE/`) — Django + DRF + SQLite
 
 Three Django apps:
-- **accounts** — Custom User model, Role/Permission models, JWT auth (PyJWT), registration/login APIs, user/role management ViewSets
+- **accounts** — Custom User model, Role/Permission models, JWT auth (PyJWT), user/role management ViewSets
 - **transactions** — Transaction and Category models, CRUD ViewSet with django-filter, CSV export
-- **analytics** — Read-only API views for summary, category breakdown, monthly totals, recent activity (all use ORM aggregation)
+- **analytics** — Summary, category breakdown, monthly totals, recent activity (ORM aggregation with `Sum`, `Count`, `TruncMonth`)
 
 ### Auth System
 
 JWT authentication via custom middleware + DRF authentication bridge:
-1. `BE/accounts/middleware.py` — `JWTAuthMiddleware` decodes Bearer token, sets `request.user`. Skips `/api/accounts/login/` and `/api/accounts/register/`.
-2. `BE/accounts/authentication.py` — `JWTAuthentication` bridges middleware-set user into DRF's request system.
-3. `BE/accounts/utils.py` — `generate_tokens()` creates access (1h) and refresh (7d) JWT tokens.
+1. `accounts/middleware.py` — `JWTAuthMiddleware` decodes Bearer token from `Authorization` header, sets `request.user`. Public paths (`/login/`, `/register/`) are skipped.
+2. `accounts/authentication.py` — `JWTAuthentication` bridges the middleware-set user into DRF's request system.
+3. `accounts/utils.py` — `generate_tokens()` creates access (1h) and refresh (7d) JWT tokens using PyJWT.
 
 ### Permission System
 
-Single permission class: `BE/accounts/permissions.py` → `RolePermission`
+Single permission class: `accounts/permissions.py` → `RolePermission`
 
-- Each ViewSet sets `permission_resource = 'resource_name'` (e.g., `'transactions'`)
-- DRF action maps to permission action: list/retrieve→view, create→create, update/partial_update→update, destroy→delete
-- Required permission string: `{resource}.{action}` (e.g., `transactions.view`)
-- Wildcard support: `{resource}.*` grants all actions on that resource
-- Permission check: `User.has_perm_code()` queries through User→Roles→Permissions
+- Each ViewSet sets `permission_resource` (e.g., `'transactions'`)
+- DRF actions map to permissions: list/retrieve → `view`, create → `create`, update/partial_update → `update`, destroy → `delete`
+- Permission format: `{resource}.{action}` (e.g., `transactions.view`)
+- Wildcard: `{resource}.*` grants all actions on that resource
+- Check: `User.has_perm_code()` queries through User → Roles → Permissions
 
-### Default Roles (seeded via `python manage.py seed_data`)
-- **viewer** — transactions.view, categories.view
-- **analyst** — transactions.view, categories.view, analytics.view
-- **admin** — all resources via wildcards (transactions.*, categories.*, analytics.*, users.*, roles.*)
+### Roles
 
-Admin credentials: `admin` / `admin123`
+| Role | Permissions | Description |
+|------|------------|-------------|
+| **Viewer** | `transactions.view`, `categories.view`, `analytics.view` | View-only access to records and analytics |
+| **Analyst** | `transactions.*` (CRUD), `categories.view`, `analytics.view` | Can create/edit/delete own transactions + view analytics |
+| **Admin** | `transactions.*`, `categories.*`, `analytics.*`, `users.*`, `roles.*` | Full access including user and role management |
 
 ### Data Scoping
-- Regular users see only their own transactions/analytics
-- Admin users (those with `users.view` permission) see all data, with optional `?user_id=` filter
+- All authenticated users can view all transactions and analytics
+- Users can only update/delete their own transactions (unless admin)
+- Admin can manage all records, users, and roles
 
-### Frontend (`FE/`) — React + Tailwind + shadcn/ui
+### Frontend (`FE/`) — React + TypeScript + Tailwind + shadcn/ui
 
-Vite dev server proxies `/api` requests to Django backend on port 8000.
-
-Key files:
-- `FE/src/lib/api.ts` — API helper with automatic token refresh and auth header injection
-- `FE/src/context/AuthContext.tsx` — Auth state provider, exposes `useAuth()` hook
-- `FE/src/pages/` — Login, Register, Dashboard, Transactions (CRUD + filters + pagination), AdminPanel (user/role management)
+Pages:
+- **Login / Register** — JWT auth with token stored in localStorage
+- **Dashboard** — Summary cards, recent activity, monthly totals, category breakdown (viewers see a simplified transaction list)
+- **Transactions** — Full CRUD with filters (type, category, date range), pagination, CSV export. Create/edit/delete buttons hidden for viewer role.
+- **Admin Panel** — User management (create, assign roles, deactivate) and role management (create with permission selection, delete). Only visible to admin.
 
 ### API Endpoints
-- `POST /api/accounts/register/`, `POST /api/accounts/login/`, `POST /api/accounts/refresh/` — public auth
-- `GET /api/accounts/me/` — current user profile
-- `/api/accounts/users/` — user CRUD (admin), `POST .../users/{id}/assign_roles/`
-- `/api/accounts/roles/` — role CRUD (admin), `GET /api/accounts/permissions/`
-- `/api/transactions/` — transaction CRUD with filters (type, category, date_from, date_to, amount_min, amount_max, search, ordering)
-- `GET /api/transactions/export/csv/` — CSV export
-- `/api/categories/` — category CRUD
-- `/api/analytics/summary/`, `/api/analytics/category-breakdown/`, `/api/analytics/monthly-totals/`, `/api/analytics/recent-activity/`
+
+**Auth (public)**
+- `POST /api/accounts/register/`
+- `POST /api/accounts/login/`
+- `POST /api/accounts/refresh/`
+
+**User**
+- `GET /api/accounts/me/`
+- `/api/accounts/users/` — CRUD (admin)
+- `POST /api/accounts/users/{id}/assign_roles/`
+- `/api/accounts/roles/` — CRUD (admin)
+- `GET /api/accounts/permissions/`
+
+**Transactions**
+- `/api/transactions/` — CRUD with filters: `type`, `category`, `date_from`, `date_to`, `amount_min`, `amount_max`, `search`, `ordering`
+- `GET /api/transactions/export/csv/`
+- `/api/categories/` — CRUD
+
+**Analytics**
+- `GET /api/analytics/summary/`
+- `GET /api/analytics/category-breakdown/`
+- `GET /api/analytics/monthly-totals/`
+- `GET /api/analytics/recent-activity/`
